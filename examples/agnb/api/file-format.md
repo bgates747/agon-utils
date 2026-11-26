@@ -30,6 +30,27 @@ DATA: width * height bytes for implemented format 1 (RGBA2222)
 The loader streams and consolidates `DATA`, selects the same buffer ID, and
 creates the bitmap using the retained `IMAG` metadata.
 
+## Image records with optional DATA alignment — version 0.4
+
+`VERS` is `00 04`. In each `LIST BUFR`, the only permitted addition to
+the 0.1 record layout is one `JUNK` chunk immediately between `IMAG` and
+`DATA`. Everything else in the image record retains its 0.1 meaning.
+
+Let `p` be the absolute offset where DATA bytes would begin in this record
+without its JUNK. Compute `gap = (-p) mod 512`. If the gap is zero, omit JUNK.
+Otherwise insert a JUNK chunk occupying `gap` bytes total if `gap >= 8`, or
+`gap + 512` bytes if `gap < 8`. Its u32 payload size excludes its eight-byte
+header. It is a multiple of four in 0..508, and every byte is zero.
+`LIST` and `RIFF` lengths include the insertion. DATA starts at an absolute
+multiple of 512, with its original length and byte order.
+
+Readers validate JUNK framing, minimality, zero bytes and the DATA header and
+enclosing bounds before reading DATA. An unaligned record without JUNK is also
+valid in 0.4. Version 0.1 cannot contain JUNK. Strict legacy readers reject 0.4
+at VERS. The existing writer defaults to byte-identical 0.1 output. Use
+`--build-container --align-buffer-id ID` (repeat for additional IDs) in the
+image harness writer to select aligned records and emit 0.4.
+
 ## Audio records — provisional version 0.2
 
 ```text

@@ -27,7 +27,7 @@ with Z set after every record has been loaded and finalized, or an
 `agnb_error_*` value with NZ set. The same result remains in
 `agnb_last_error`.
 
-The image loader accepts AGNB 0.1 `BHDR/IMAG/DATA` records and creates VDP
+The image loader accepts AGNB 0.1 and 0.4 image records and creates VDP
 bitmaps. The audio loader accepts provisional AGNB 0.2 `BHDR/AUDI/DATA`
 records and creates VDP samples. Neither routine plots, plays, waits for input,
 prints diagnostics, or owns application filenames.
@@ -44,6 +44,26 @@ after each VDP sample is finalized. `agnb_load_audio` selects an internal
 no-op callback, preserving its original calling convention. Applications can
 use the callback boundary for loading animation or progress reporting without
 placing application behavior in the container API.
+
+## Header-only image streaming
+
+For applications that consume pixels directly, pass the filename in DE to
+`agnb_open_image_stream`. It validates RIFF and VERS and leaves the reader's
+`agnb_fil` open on success. Call `agnb_read_image_record` to validate one
+record and position that same FIL at the first DATA byte. Both calls return
+A=0/Z on success or an AGNB error/NZ. Metadata and the u32 byte count are
+available in `agnb_metadata`. These calls issue no VDP commands.
+
+Either use `agnb_read_exact` (BC=count, DE=destination), which maintains the
+API's logical offset, or take over the FIL and stream the declared DATA bytes
+with direct FatFS reads. The caller bounds each read to the remaining DATA.
+For further records via the API, use its exact-read routine throughout and
+call `agnb_finish_buffer_list` after consuming DATA to validate trailing
+padding. Compare `agnb_state_file_offset` with `agnb_state_riff_end` before
+requesting another record. Direct FatFS reads bypass that state. A single-record
+consumer using direct reads can validate any trailing padding itself and call
+`agnb_close` without invoking another parser routine. Close after success or a
+record error.
 
 ## External dependencies
 

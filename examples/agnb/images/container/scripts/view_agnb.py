@@ -69,7 +69,7 @@ def parse_container(path: Path) -> tuple[bytes, list[ImageRecord]]:
         )
 
     records = []
-    version_seen = False
+    version = None
     offset = 12
     while offset < len(data):
         chunk_offset = offset
@@ -78,16 +78,16 @@ def parse_container(path: Path) -> tuple[bytes, list[ImageRecord]]:
         )
 
         if chunk_id == b"VERS":
-            if version_seen or records:
+            if version is not None or records:
                 raise ValueError("VERS must occur once before all buffer records")
-            if data[payload_start:payload_end] != b"\x00\x01":
-                raise ValueError("Viewer supports only AGNB version 0.1")
-            version_seen = True
+            version = data[payload_start:payload_end]
+            if version not in (b"\x00\x01", b"\x00\x04"):
+                raise ValueError("Viewer supports AGNB image versions 0.1 and 0.4")
             continue
 
         if chunk_id != b"LIST":
             continue
-        if not version_seen:
+        if version is None:
             raise ValueError("LIST BUFR encountered before VERS")
         if payload_end - payload_start < 4:
             raise ValueError(f"Truncated LIST at file offset {chunk_offset}")
@@ -102,7 +102,15 @@ def parse_container(path: Path) -> tuple[bytes, list[ImageRecord]]:
             nested_offset = nested_chunk[3]
         if nested_offset != payload_end:
             raise ValueError(f"Invalid LIST boundary at file offset {chunk_offset}")
-        if [item[0] for item in nested] != [b"BHDR", b"IMAG", b"DATA"]:
+        layout = [item[0] for item in nested]
+        if version == b"\x00\x04" and layout == [b"BHDR", b"IMAG", b"JUNK", b"DATA"]:
+            _, junk_start, junk_end, _ = nested.pop(2)
+            junk_size = junk_end - junk_start
+            if (junk_size > 508 or junk_size % 4 or junk_start % 512 == 0
+                    or (junk_end + 8) % 512 or any(data[junk_start:junk_end])):
+                raise ValueError(f"Invalid alignment JUNK at file offset {junk_start - 8}")
+            layout.pop(2)
+        if layout != [b"BHDR", b"IMAG", b"DATA"]:
             raise ValueError(
                 f"Unsupported BUFR layout at file offset {chunk_offset}: "
                 f"{[item[0] for item in nested]!r}"
@@ -124,7 +132,7 @@ def parse_container(path: Path) -> tuple[bytes, list[ImageRecord]]:
 
         _id, data_start, data_end, _next = nested[2]
         dataSize = data_end - data_start
-        if not width or not height or dataSize != width * height:
+        if not width or not height or dataSize != width * height or dataSize > 0xFFFFFF:
             raise ValueError(
                 f"Invalid RGBA2222 dimensions or DATA size at {chunk_offset}"
             )
@@ -142,7 +150,7 @@ def parse_container(path: Path) -> tuple[bytes, list[ImageRecord]]:
             )
         )
 
-    if not version_seen:
+    if version is None:
         raise ValueError("Missing VERS chunk")
     if not records:
         raise ValueError("Container contains no supported image records")

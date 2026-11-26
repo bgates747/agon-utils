@@ -14,6 +14,11 @@ CONTAINER_ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("container_do_assembly", SCRIPT_FILE)
 WRITER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(WRITER)
+VIEWER_SPEC = importlib.util.spec_from_file_location(
+    "container_viewer", SCRIPT_FILE.with_name("view_agnb.py")
+)
+VIEWER = importlib.util.module_from_spec(VIEWER_SPEC)
+VIEWER_SPEC.loader.exec_module(VIEWER)
 
 
 def read_chunk(data: bytes, offset: int, boundary: int):
@@ -124,7 +129,7 @@ class ContainerWriterTests(unittest.TestCase):
 
 class LoaderLifecycleTests(unittest.TestCase):
     def test_each_open_resets_logical_reader_position(self):
-        loader = (CONTAINER_ROOT / "src" / "asm" / "agnb.inc").read_text()
+        loader = (CONTAINER_ROOT.parents[1] / "api" / "agnb_api.inc").read_text()
         open_body = loader.split("agnb_open:", 1)[1].split("agnb_close:", 1)[0]
 
         self.assertIn(
@@ -148,6 +153,81 @@ class LoaderLifecycleTests(unittest.TestCase):
         app = (CONTAINER_ROOT / "src" / "asm" / "app.asm").read_text()
         main_body = app.split("main:", 1)[1].split("mainloop:", 1)[0]
         self.assertEqual(main_body.count("call agnb_load_images"), 2)
+
+
+class AlignedImageTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.container = self.directory / "test.agnb"
+
+    def image(self, buffer_id, size):
+        pixels = bytes(i % 256 for i in range(size))
+        path = self.directory / f"{buffer_id}.rgba2"
+        path.write_bytes(pixels)
+        return WRITER.ImageRecord("test.png", "test", buffer_id, size, 1, path, size)
+
+    def read(self, data):
+        self.container.write_bytes(data)
+        return VIEWER.parse_container(self.container)[1]
+
+    def test_alignment_is_per_record_and_handles_small_gaps(self):
+        last = self.image(2, 257)
+        for first_size, offset, junk_size in (
+            (384, 512, 0), (388, 1024, 508), (392, 512, None)
+        ):
+            with self.subTest(first_size=first_size):
+                first = self.image(1, first_size)
+                records = [first, last]
+                old = WRITER.build_container(records)
+                new = WRITER.build_container(records, align_buffer_ids={2})
+                self.assertEqual(old[20:22], b"\x00\x01")
+                self.assertEqual(new[20:22], b"\x00\x04")
+                old_first, old_last = self.read(old)
+                new_first, new_last = self.read(new)
+                self.assertEqual(old_last.dataOffset, 120 + first_size)
+                self.assertEqual(new_first.dataOffset, old_first.dataOffset)
+                self.assertEqual(new_last.dataOffset, offset)
+                self.assertEqual(new[offset:offset + last.dataSize], last.rgbaFile.read_bytes())
+                junk_header = old_last.dataOffset - 8
+                if junk_size is None:
+                    self.assertEqual(new[junk_header:junk_header + 4], b"DATA")
+                else:
+                    self.assertEqual(new[junk_header:junk_header + 4], b"JUNK")
+                    self.assertEqual(struct.unpack_from("<I", new, junk_header + 4)[0], junk_size)
+
+    def test_rejects_bad_alignment_chunks_and_legacy_version(self):
+        good = WRITER.build_container([self.image(1, 257)], align_buffer_ids={1})
+        self.assertEqual(self.read(good)[0].dataOffset, 512)
+
+        def replace_junk(chunks):
+            data = bytearray(good[:64] + chunks + good[504:])
+            struct.pack_into("<I", data, 4, len(data) - 8)
+            struct.pack_into("<I", data, 28, len(data) - 32)
+            return data
+
+        junk = WRITER.make_chunk(b"JUNK", bytes(432))
+        fixtures = {
+            "nonzero": replace_junk(WRITER.make_chunk(b"JUNK", b"x" + bytes(431))),
+            "misaligned": replace_junk(WRITER.make_chunk(b"JUNK", bytes(428))),
+            "oversize": replace_junk(WRITER.make_chunk(b"JUNK", bytes(944))),
+            "unaligned-size": replace_junk(WRITER.make_chunk(b"JUNK", bytes(431))),
+            "duplicate": replace_junk(junk + WRITER.make_chunk(b"JUNK", b"")),
+            "misplaced": good[:36] + junk + good[36:64] + good[504:],
+            "padding-outside-list": good[:-1],
+            "truncated-junk": good[:400],
+            "crosses-list-boundary": good[:68] + struct.pack("<I", len(good)) + good[72:],
+            "legacy-with-junk": good[:21] + b"\x01" + good[22:],
+        }
+        for name in ("misplaced", "padding-outside-list", "truncated-junk"):
+            data = bytearray(fixtures[name])
+            struct.pack_into("<I", data, 4, len(data) - 8)
+            struct.pack_into("<I", data, 28, len(data) - 32)
+            fixtures[name] = data
+        for name, data in fixtures.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.read(data)
 
 
 if __name__ == "__main__":

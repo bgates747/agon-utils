@@ -2,9 +2,11 @@
 ; =====================================
 ;
 ; Public entry points:
-;   agnb_load_images: DE -> zero-terminated AGNB 0.1 image filename
+;   agnb_load_images: DE -> zero-terminated AGNB 0.1 or 0.4 image filename
 ;   agnb_load_images_with_callback:
 ;                     DE -> filename, HL -> completed-image callback
+;   agnb_open_image_stream: DE -> image filename, open and validate envelope
+;   agnb_read_image_record: validate one record and stop at its DATA payload
 ;   agnb_load_audio:  DE -> zero-terminated AGNB 0.2 audio filename
 ;   agnb_load_audio_with_callback:
 ;                     DE -> filename, HL -> completed-audio callback
@@ -42,6 +44,9 @@
 ; reading or uploading DATA. Chunk traversal advances by:
 ;
 ;     8 + ((payload_size + 3) & ~3)
+;
+; Version 0.4 additionally allows a single all-zero JUNK between IMAG and DATA
+; to place the first pixel on an absolute 512-byte boundary. See file-format.md.
 ;
 ; The offsets below are indices from the beginning of the named header or
 ; payload. RIFF and chunk sizes are u32 values even though ADL registers are
@@ -82,9 +87,10 @@ agnb_imag_payload_size:    equ 5
 ; DATA payload
 agnb_data_pixels:          equ 0
 
-; Values supported by the version 0.1 image loader
+; Values supported by the image loader
 agnb_version_major:        equ 0
 agnb_version_minor:        equ 1
+agnb_aligned_image_minor:  equ 4
 agnb_image_rgba2222:       equ 1
 
 
@@ -100,6 +106,7 @@ agnb_id_list:              db "LIST"
 agnb_id_bufr:              db "BUFR"
 agnb_id_bhdr:              db "BHDR"
 agnb_id_imag:              db "IMAG"
+agnb_id_junk:              db "JUNK"
 agnb_id_data:              db "DATA"
 
 
@@ -190,6 +197,7 @@ agnb_record_has_imag:      equ 1
 agnb_record_has_data:      equ 2
 
 agnb_record_flags:         db 0
+agnb_image_minor:          db 0
 agnb_last_error:           db agnb_error_ok
 agnb_file_is_open:         db 0
 
@@ -323,13 +331,8 @@ agnb_load_images:
 ; inputs: DE = filename; HL = callback whose result is ignored
 agnb_load_images_with_callback:
     ld (agnb_image_callback),hl
-    call agnb_open
+    call agnb_open_image_stream
     ret nz
-
-    call agnb_read_riff_header
-    jr nz,@load_error
-    call agnb_read_vers
-    jr nz,@load_error
 
 @next_record:
 ; End only at the exact declared RIFF boundary. A position beyond it is an
@@ -385,6 +388,23 @@ agnb_call_image_callback:
 
 agnb_image_callback_noop:
     xor a
+    ret
+
+; Open and validate an image container without reading records or using VDP.
+; DE = filename. On success the open FIL is positioned after VERS.
+agnb_open_image_stream:
+    call agnb_open
+    ret nz
+    call agnb_read_riff_header
+    jr nz,@error
+    call agnb_read_vers
+    ret z
+@error:
+    push af
+    call agnb_close
+    pop af
+    ld (agnb_last_error),a
+    or a
     ret
 
 ; Read exactly BC bytes from agnb_fil into DE.
@@ -557,6 +577,8 @@ agnb_read_riff_header:
 ; destroys: AF, BC, DE, HL
 agnb_read_chunk_header:
     ld bc,agnb_chunk_header_size
+    call agnb_require_room
+    ret nz
     ld de,agnb_header
     call agnb_read_exact
     ret nz
@@ -597,6 +619,31 @@ agnb_read_chunk_header:
     ld (agnb_last_error),a
     ret
 
+; Require BC bytes within the enclosing u32 end offset at IX.
+; Preserves BC and IX. Rejects a position already beyond the boundary.
+agnb_require_room:
+    ld hl,(ix)
+    ld de,(agnb_state+agnb_state_file_offset)
+    or a
+    sbc hl,de
+    ld a,(agnb_state+agnb_state_file_offset+3)
+    ld e,a
+    ld a,(ix+3)
+    sbc a,e
+    jr c,@bad_bounds
+    or a
+    jr nz,@success
+    sbc hl,bc
+    jr c,@bad_bounds
+@success:
+    xor a
+    ret
+@bad_bounds:
+    ld a,agnb_error_bounds
+    ld (agnb_last_error),a
+    or a
+    ret
+
 ; Validate the single VERS payload and supported version.
 ; inputs:  file positioned at the VERS chunk header
 ; outputs: file positioned at the following top-level chunk
@@ -621,6 +668,8 @@ agnb_read_vers:
 
 ; Read the two-byte payload and its two required zero padding bytes together.
     ld bc,4
+    call agnb_require_room
+    ret nz
     ld de,agnb_header
     call agnb_read_exact
     ret nz
@@ -629,7 +678,11 @@ agnb_read_vers:
     jr nz,@bad_version
     ld a,(agnb_header+agnb_vers_minor)
     cp agnb_version_minor
+    jr z,@supported
+    cp agnb_aligned_image_minor
     jr nz,@bad_version
+@supported:
+    ld (agnb_image_minor),a
     ld a,(agnb_header+2)
     or a
     jr nz,@bad_chunk
@@ -649,9 +702,10 @@ agnb_read_vers:
     or a
     ret
 
-; Parse one LIST BUFR and require BHDR, IMAG, DATA in that order.
+; Parse one LIST BUFR: BHDR, IMAG, optional 0.4 JUNK, then DATA.
 ; inputs:  file positioned at a LIST chunk header
 ; outputs: normalized metadata and DATA size retained; file positioned at DATA
+agnb_read_image_record:
 agnb_read_buffer_list:
     xor a
     ld (agnb_record_flags),a
@@ -662,14 +716,14 @@ agnb_read_buffer_list:
     ld hl,agnb_header+agnb_chunk_id
     ld de,agnb_id_list
     call agnb_compare_fourcc
-    jr nz,@bad_chunk
+    jp nz,@bad_chunk
 
 ; LIST payload must at least contain its type and three nested chunk headers.
     ld hl,(agnb_state+agnb_state_chunk_size)
     ld de,3*agnb_chunk_header_size+agnb_list_type_size
     or a
     sbc hl,de
-    jr c,@bad_chunk
+    jp c,@bad_chunk
     ld hl,(agnb_state+agnb_state_chunk_end)
     ld (agnb_state+agnb_state_list_end),hl
     ld a,(agnb_state+agnb_state_chunk_end+3)
@@ -693,6 +747,19 @@ agnb_read_buffer_list:
     ld ix,agnb_state+agnb_state_list_end
     call agnb_read_chunk_header
     ret nz
+    ld a,(agnb_image_minor)
+    cp agnb_aligned_image_minor
+    jr nz,@expect_data
+    ld hl,agnb_header+agnb_chunk_id
+    ld de,agnb_id_junk
+    call agnb_compare_fourcc
+    jr nz,@expect_data
+    call agnb_read_image_junk
+    ret nz
+    ld ix,agnb_state+agnb_state_list_end
+    call agnb_read_chunk_header
+    ret nz
+@expect_data:
     ld hl,agnb_header+agnb_chunk_id
     ld de,agnb_id_data
     call agnb_compare_fourcc
@@ -703,6 +770,8 @@ agnb_read_buffer_list:
     ld (agnb_metadata+agnb_meta_data_size+3),a
     call agnb_validate_image_data_size
     ret nz
+    call agnb_validate_image_list_end
+    ret nz
     ld a,(agnb_record_flags)
     or 1<<agnb_record_has_data
     ld (agnb_record_flags),a
@@ -711,6 +780,85 @@ agnb_read_buffer_list:
     ret
 @bad_chunk:
     ld a,agnb_error_chunk
+    ld (agnb_last_error),a
+    or a
+    ret
+
+; IX points to LIST end. At entry the position after the JUNK header is
+; where DATA would begin without JUNK. Refuse padding at an aligned offset.
+agnb_read_image_junk:
+    ld hl,(agnb_state+agnb_state_file_offset)
+    ld a,h
+    and 1
+    or l
+    jr z,@bad_chunk
+
+; The bounded, four-byte-multiple size makes an aligned result unique.
+    ld a,(agnb_state+agnb_state_chunk_size+3)
+    or a
+    jr nz,@bad_chunk
+    ld bc,(agnb_state+agnb_state_chunk_size)
+    ld hl,508
+    sbc hl,bc
+    jr c,@bad_chunk
+    ld a,c
+    and 3
+    jr nz,@bad_chunk
+    ld hl,(agnb_state+agnb_state_chunk_end)
+    ld de,agnb_chunk_header_size
+    add hl,de
+    ld a,h
+    and 1
+    or l
+    jr nz,@bad_chunk
+
+; Save the validated count across the FatFS read.
+    push bc
+    ld de,agnb_io_buffer
+    call agnb_read_exact
+    pop bc
+    ret nz
+    ld hl,agnb_io_buffer
+@check_zero:
+    ld a,b
+    or c
+    ret z
+    ld a,(hl)
+    or a
+    jr nz,@bad_chunk
+    inc hl
+    dec bc
+    jr @check_zero
+@bad_chunk:
+    ld a,agnb_error_chunk
+    ld (agnb_last_error),a
+    or a
+    ret
+
+; The u32 LIST end must equal DATA end plus the 0..3 alignment bytes.
+; Validate this before handing DATA to either an application or VDP.
+agnb_validate_image_list_end:
+    ld hl,(agnb_state+agnb_state_list_end)
+    ld de,(agnb_state+agnb_state_chunk_end)
+    or a
+    sbc hl,de
+    ld a,(agnb_state+agnb_state_chunk_end+3)
+    ld e,a
+    ld a,(agnb_state+agnb_state_list_end+3)
+    sbc a,e
+    or a
+    jr nz,@bad_bounds
+    ld a,(agnb_metadata+agnb_meta_data_size)
+    neg
+    and 3
+    ld de,0
+    ld e,a
+    sbc hl,de
+    jr nz,@bad_bounds
+    xor a
+    ret
+@bad_bounds:
+    ld a,agnb_error_bounds
     ld (agnb_last_error),a
     or a
     ret
@@ -735,6 +883,8 @@ agnb_read_bhdr:
 
 ; Read two payload bytes plus two zero padding bytes.
     ld bc,4
+    call agnb_require_room
+    ret nz
     ld de,agnb_header
     call agnb_read_exact
     ret nz
@@ -794,6 +944,8 @@ agnb_read_imag:
 
 ; Read five payload bytes plus three zero padding bytes.
     ld bc,8
+    call agnb_require_room
+    ret nz
     ld de,agnb_header
     call agnb_read_exact
     ret nz

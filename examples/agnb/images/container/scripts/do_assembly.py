@@ -74,6 +74,7 @@ APP_BINARY_ASM_PATH = Path("../../tgt/app.bin")
 
 VERSION_MAJOR = 0
 VERSION_MINOR = 1
+ALIGNED_VERSION_MINOR = 4
 IMAGE_FORMAT_RGBA2222 = 1
 MAX_U32 = 0xFFFFFFFF
 
@@ -115,7 +116,9 @@ def load_image_records() -> list[ImageRecord]:
     ]
 
 
-def make_buffer_record(record: ImageRecord) -> bytes:
+def make_buffer_record(
+    record: ImageRecord, *, file_offset: int = 0, align_data: bool = False
+) -> bytes:
     """Return one aligned LIST BUFR record."""
     pixels = record.rgbaFile.read_bytes()
     if len(pixels) != record.dataSize:
@@ -123,7 +126,7 @@ def make_buffer_record(record: ImageRecord) -> bytes:
             f"RGBA2222 file changed while building: {record.rgbaFile}"
         )
 
-    nested_chunks = b"".join(
+    metadata = b"".join(
         (
             make_chunk(b"BHDR", struct.pack("<H", record.bufferId)),
             make_chunk(
@@ -135,30 +138,46 @@ def make_buffer_record(record: ImageRecord) -> bytes:
                     IMAGE_FORMAT_RGBA2222,
                 ),
             ),
-            make_chunk(b"DATA", pixels),
         )
     )
-    return make_chunk(b"LIST", b"BUFR" + nested_chunks)
+    padding = b""
+    if align_data:
+        # LIST header/type, metadata, then the DATA header.
+        data_offset = file_offset + 12 + len(metadata) + 8
+        gap = (-data_offset) % 512
+        if gap:
+            if gap < 8:
+                gap += 512
+            padding = make_chunk(b"JUNK", bytes(gap - 8))
+    return make_chunk(b"LIST", b"BUFR" + metadata + padding + make_chunk(b"DATA", pixels))
 
 
-def build_container(records: list[ImageRecord]) -> bytes:
+def build_container(
+    records: list[ImageRecord], *, align_buffer_ids: frozenset[int] = frozenset()
+) -> bytes:
     """Compile validated image records into one complete RIFF AGNB file."""
     if not records:
         raise ValueError("An AGNB container requires at least one buffer record")
 
+    unknown_ids = align_buffer_ids.difference(record.bufferId for record in records)
+    if unknown_ids:
+        raise ValueError(f"Unknown buffer IDs selected for alignment: {sorted(unknown_ids)}")
+    minor = ALIGNED_VERSION_MINOR if align_buffer_ids else VERSION_MINOR
     body = bytearray(b"AGNB")
-    body.extend(make_chunk(b"VERS", bytes((VERSION_MAJOR, VERSION_MINOR))))
+    body.extend(make_chunk(b"VERS", bytes((VERSION_MAJOR, minor))))
     for record in records:
-        body.extend(make_buffer_record(record))
+        body.extend(make_buffer_record(
+            record, file_offset=8 + len(body), align_data=record.bufferId in align_buffer_ids
+        ))
 
     if len(body) > MAX_U32:
         raise ValueError(f"RIFF container is too large: {len(body) + 8} bytes")
     return b"RIFF" + struct.pack("<I", len(body)) + body
 
 
-def write_container() -> None:
+def write_container(*, align_buffer_ids: frozenset[int] = frozenset()) -> None:
     records = load_image_records()
-    container = build_container(records)
+    container = build_container(records, align_buffer_ids=align_buffer_ids)
     TARGET_DIR.mkdir(parents=True, exist_ok=True)
     CONTAINER_FILE.write_bytes(container)
     write_images_include(records)
@@ -245,14 +264,21 @@ def main() -> None:
         action="store_true",
         help="Generate images.inc and assemble app.asm into app.bin.",
     )
+    parser.add_argument(
+        "--align-buffer-id", action="append", type=lambda value: int(value, 0), default=[],
+        help="Emit AGNB 0.4 and align this buffer's DATA to 512 bytes. Repeat to select more.",
+    )
     args = parser.parse_args()
+    align_buffer_ids = frozenset(args.align_buffer_id)
+    if align_buffer_ids and args.assemble and not args.build_container:
+        parser.error("--align-buffer-id requires a container build")
 
     if not args.build_container and not args.assemble:
-        write_container()
+        write_container(align_buffer_ids=align_buffer_ids)
         run_ez80asm()
     else:
         if args.build_container:
-            write_container()
+            write_container(align_buffer_ids=align_buffer_ids)
         if args.assemble:
             run_ez80asm()
 

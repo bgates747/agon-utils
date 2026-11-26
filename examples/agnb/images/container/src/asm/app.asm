@@ -31,11 +31,12 @@ exit:
 
     include "mos_api.inc"
     include "macros.inc" ; needs to be above any other includes that use these macros
-    include "agnb.inc"
+    include "../../../../api/agnb_api.inc"
     include "input.inc"
     include "images.inc"
     include "timer.inc"
     include "includes.inc"
+    include "../../../../audio/src/asm/vdu_sound.inc" ; resolves the shared API's audio dependency
     include "debug.inc" ; TODO: for application testing only, remove for production
     include "functions.inc" ; TODO: contains dependencies of debug.inc. may not be required for production
     include "maths.inc" ; TODO: contains dependencies of functions.inc. may not be required for production
